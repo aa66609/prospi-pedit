@@ -15,9 +15,41 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
-      - name: Build
-        run: cargo build --release
+      - name: Locate Windows SDK fxc.exe and rc.exe
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\fxc.exe' -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $fxc) {
+            throw "Windows SDK x64 fxc.exe not found"
+          }
+          $rc = Join-Path $fxc.DirectoryName 'rc.exe'
+          if (-not (Test-Path $rc)) {
+            throw "Windows SDK x64 rc.exe not found next to fxc.exe"
+          }
+          "GPUI_FXC_PATH=$($fxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RC_PATH=$rc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Using GPUI_FXC_PATH=$($fxc.FullName)"
+          Write-Host "Using RC_PATH=$rc"
+
+      - name: Test (headless)
+        run: cargo test --locked --no-default-features
+
+      - name: Test (GUI)
+        run: cargo test --locked
+
+      - name: Clippy (headless)
+        run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
+
+      - name: Clippy (GUI)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Build Release
+        run: cargo build --locked --release
 
       - name: Package
         shell: pwsh

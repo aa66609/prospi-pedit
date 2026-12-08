@@ -1,7 +1,11 @@
 [package]
 name = "prospi"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
+description = "eBaseball PRO SPIRIT 單機模式外部記憶體選手編輯器（GPUI 原生介面）"
+license = "MIT"
+repository = "https://github.com/aa66609/prospi-pedit"
+readme = "README.md"
 
 [lib]
 name = "prospi"
@@ -14,13 +18,13 @@ required-features = ["gui"]
 
 [features]
 default = ["gui"]
-# GUI 只有 pedit 需要。私有工具 crate 用 default-features = false 依賴本 crate，
-# 就不會把 eframe 拖進去（編譯快很多）。
-gui = ["dep:eframe"]
+# GUI 僅 pedit 需要；無頭前端或檢驗工具可使用 default-features = false，完全不引入 GPUI 與 async-channel。
+gui = ["dep:gpui-kit", "dep:async-channel"]
 
 [dependencies]
-eframe = { version = "0.28", optional = true, default-features = false, features = ["glow", "default_fonts"] }
 serde_json = "1"
+gpui-kit = { version = "=0.13.0", optional = true, default-features = false, features = ["gpui-pre", "component", "assets"] }
+async-channel = { version = "2", optional = true }
 
 [profile.release]
 opt-level = 2
