@@ -3,6 +3,7 @@
 //! 完全不用外部 crate 做 Win32 存取，直接 FFI `kernel32`。
 #![allow(non_snake_case, non_camel_case_types, clippy::upper_case_acronyms)]
 
+use crate::core::diag::{diag_log, is_elevated};
 use std::ffi::c_void;
 use std::time::Duration;
 
@@ -23,9 +24,12 @@ const TH32CS_SNAPMODULE32: u32 = 0x10;
 const MEM_COMMIT: u32 = 0x1000;
 const MEM_PRIVATE: u32 = 0x20000;
 const PROCESS_QUERY_INFORMATION: u32 = 0x400;
+const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const PROCESS_VM_READ: u32 = 0x10;
 const PROCESS_VM_WRITE: u32 = 0x20;
 const PROCESS_VM_OPERATION: u32 = 0x8;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_INVALID_PARAMETER: u32 = 87;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -105,11 +109,18 @@ fn wide_to_string(w: &[u16]) -> String {
     String::from_utf16_lossy(&w[..n])
 }
 
-pub fn find_pid(name: &str) -> Option<u32> {
+fn last_os_error_code() -> u32 {
+    std::io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or(0) as u32
+}
+
+fn find_all_pids_with_err(name: &str) -> Result<Vec<u32>, u32> {
+    let mut pids = Vec::new();
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap.is_null() || snap as isize == -1 {
-            return None;
+            return Err(last_os_error_code());
         }
         let mut e: PROCESSENTRY32W = std::mem::zeroed();
         e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
@@ -117,27 +128,36 @@ pub fn find_pid(name: &str) -> Option<u32> {
         let mut ok = Process32FirstW(snap, &mut e);
         while ok != 0 {
             if wide_to_string(&e.szExeFile).to_lowercase() == want {
-                let pid = e.th32ProcessID;
-                CloseHandle(snap);
-                return Some(pid);
+                pids.push(e.th32ProcessID);
             }
             ok = Process32NextW(snap, &mut e);
         }
         CloseHandle(snap);
-        None
     }
+    Ok(pids)
 }
 
-/// 取得指定模組的 `(base, size)`。
+/// 列出系統中所有符合名稱（不分大小寫）的行程 PID。
+pub fn find_all_pids(name: &str) -> Vec<u32> {
+    find_all_pids_with_err(name).unwrap_or_default()
+}
+
+pub fn find_pid(name: &str) -> Option<u32> {
+    find_all_pids(name).into_iter().next()
+}
+
+/// 取得指定模組的 `(base, size)`；失敗時回傳最後一次 Win32 錯誤碼（`0` 表示快照成功但未列出該模組）。
 ///
 /// 行程啟動初期 `CreateToolhelp32Snapshot(TH32CS_SNAPMODULE)` 常因 `ERROR_BAD_LENGTH`
 /// 暫時失敗，依 MSDN 規範自動重試最多 5 次。
-pub fn module_info(pid: u32, name: &str) -> Option<(usize, usize)> {
+pub fn module_info_with_err(pid: u32, name: &str) -> Result<(usize, usize), u32> {
     let want = name.to_lowercase();
+    let mut last_err = 0u32;
     for attempt in 0..5 {
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
             if snap.is_null() || snap as isize == -1 {
+                last_err = last_os_error_code();
                 if attempt < 4 {
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -151,19 +171,116 @@ pub fn module_info(pid: u32, name: &str) -> Option<(usize, usize)> {
                     let b = e.modBaseAddr;
                     let s = e.modBaseSize as usize;
                     CloseHandle(snap);
-                    return Some((b, s));
+                    return Ok((b, s));
                 }
                 ok = Module32NextW(snap, &mut e);
             }
             CloseHandle(snap);
-            return None;
+            return Err(0);
         }
     }
-    None
+    Err(last_err)
+}
+
+pub fn module_info(pid: u32, name: &str) -> Option<(usize, usize)> {
+    module_info_with_err(pid, name).ok()
 }
 
 pub fn module_base(pid: u32, name: &str) -> Option<usize> {
     module_info(pid, name).map(|(b, _)| b)
+}
+
+/// `OpenProcess(0x0438)` 失敗後的分級唯讀探針結果（供 `pedit.log` 區分權限落差與核心攔截）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenProcessProbe {
+    /// `PROCESS_QUERY_LIMITED_INFORMATION (0x1000)`
+    pub query_limited: Result<(), u32>,
+    /// `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ (0x0410)`
+    pub query_vm_read: Result<(), u32>,
+}
+
+fn try_open_probe(access: u32, pid: u32) -> Result<(), u32> {
+    let h = unsafe { OpenProcess(access, 0, pid) };
+    if h.is_null() {
+        Err(last_os_error_code())
+    } else {
+        unsafe { CloseHandle(h) };
+        Ok(())
+    }
+}
+
+fn probe_open_process(pid: u32) -> OpenProcessProbe {
+    OpenProcessProbe {
+        query_limited: try_open_probe(PROCESS_QUERY_LIMITED_INFORMATION, pid),
+        query_vm_read: try_open_probe(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, pid),
+    }
+}
+
+pub fn format_probe_result(r: Result<(), u32>) -> String {
+    match r {
+        Ok(()) => "OK".to_string(),
+        Err(code) => format!("Err({code})"),
+    }
+}
+
+/// 將 `OpenProcess` 失敗轉為帶 Win32 錯誤碼與處置建議的可讀訊息（純函式）。
+pub fn format_open_process_error(pid: u32, code: u32, is_admin: Option<bool>) -> String {
+    match code {
+        ERROR_ACCESS_DENIED => match is_admin {
+            Some(false) => format!(
+                "OpenProcess 失敗 (pid {pid}, err=5 存取被拒：請試右鍵「以系統管理員身分執行」或檢查防毒白名單)"
+            ),
+            Some(true) => format!(
+                "OpenProcess 失敗 (pid {pid}, err=5 存取被拒，已為管理員：請檢查防毒行為防護／白名單或其他反作弊程式)"
+            ),
+            None => format!(
+                "OpenProcess 失敗 (pid {pid}, err=5 存取被拒：請檢查系統管理員權限或防毒白名單)"
+            ),
+        },
+        ERROR_INVALID_PARAMETER => format!(
+            "OpenProcess 失敗 (pid {pid}, err=87 行程已結束或無效：請確認遊戲仍在執行並重按「重新附加」)"
+        ),
+        _ => format!("OpenProcess 失敗 (pid {pid}, err={code})"),
+    }
+}
+
+/// 將附加期間 `ReadProcessMemory` 驗證 PE Header 失敗轉為可讀錯誤訊息（純函式）。
+pub fn format_pe_read_error(pid: u32, code: u32) -> String {
+    match code {
+        ERROR_ACCESS_DENIED => format!(
+            "讀取遊戲記憶體失敗 (pid {pid}, err=5 存取被拒：權限可能遭防毒或反作弊攔截)"
+        ),
+        _ => format!("讀取遊戲 PE Header 失敗 (pid {pid}, err={code})"),
+    }
+}
+
+/// 多個同名候選 PID 全數附加失敗時，挑選最具代表性的錯誤回報給使用者（優先 `err=5`）。
+pub fn pick_attach_error(attempts: &[(u32, u32, String)]) -> String {
+    if let Some((_, _, msg)) = attempts.iter().find(|(_, code, _)| *code == ERROR_ACCESS_DENIED) {
+        return msg.clone();
+    }
+    attempts
+        .last()
+        .map(|(_, _, msg)| msg.clone())
+        .unwrap_or_else(|| format!("附加行程 {PROC_NAME} 失敗"))
+}
+
+/// 從記憶體中的 PE Header 解析 `IMAGE_FILE_HEADER.TimeDateStamp`（識別遊戲編譯版本，純函式）。
+pub fn pe_timestamp(hdr: &[u8]) -> Option<u32> {
+    if hdr.len() < 0x40 || &hdr[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_off = u32::from_le_bytes([hdr[0x3C], hdr[0x3D], hdr[0x3E], hdr[0x3F]]) as usize;
+    let pe_end = pe_off.checked_add(24)?;
+    if pe_end > hdr.len() || &hdr[pe_off..pe_off + 4] != b"PE\0\0" {
+        return None;
+    }
+    Some(u32::from_le_bytes([
+        hdr[pe_off + 8],
+        hdr[pe_off + 9],
+        hdr[pe_off + 10],
+        hdr[pe_off + 11],
+    ]))
 }
 
 /// 解析 PE Header 中的所有區段：`(name, rva, vsize, characteristics)`（純函式，含溢位防呆）。
@@ -310,8 +427,118 @@ unsafe impl Sync for Proc {}
 
 impl Proc {
     /// 附加到遊戲行程（讀＋寫）。Denuvo 不擋外部 RPM/WPM，免管理員。
+    ///
+    /// 若系統中存在多個同名行程（例如殘留／異常行程），會依序嘗試直到取得可用 handle、主模組基址且
+    /// 可實際讀取 `MZ` PE Header；所有失敗嘗試與探針結果皆會寫入單行 `pedit.log` 診斷紀錄。
     pub fn attach() -> Result<Proc, String> {
-        let pid = find_pid(PROC_NAME).ok_or_else(|| format!("找不到行程 {PROC_NAME}"))?;
+        let pids = match find_all_pids_with_err(PROC_NAME) {
+            Ok(v) => v,
+            Err(code) => {
+                diag_log("attach", format!("列舉系統行程快照失敗 err={code}"));
+                return Err(format!("無法列舉系統行程 (err={code})"));
+            }
+        };
+        if pids.is_empty() {
+            diag_log("attach", format!("找不到行程 {PROC_NAME}"));
+            return Err(format!("找不到行程 {PROC_NAME}"));
+        }
+
+        let admin = is_elevated();
+        let mut attempts: Vec<(u32, u32, String)> = Vec::with_capacity(pids.len());
+        let mut diag_details: Vec<String> = Vec::with_capacity(pids.len());
+
+        for &pid in &pids {
+            let h = unsafe {
+                OpenProcess(
+                    PROCESS_QUERY_INFORMATION
+                        | PROCESS_VM_READ
+                        | PROCESS_VM_WRITE
+                        | PROCESS_VM_OPERATION,
+                    0,
+                    pid,
+                )
+            };
+            if h.is_null() {
+                let code = last_os_error_code();
+                let probe = probe_open_process(pid);
+                diag_details.push(format!(
+                    "pid={pid} OpenProcess(0x0438)=Err({code}) probe(0x1000={}, 0x0410={})",
+                    format_probe_result(probe.query_limited),
+                    format_probe_result(probe.query_vm_read),
+                ));
+                attempts.push((pid, code, format_open_process_error(pid, code, admin)));
+                continue;
+            }
+            let (base, size) = match module_info_with_err(pid, PROC_NAME) {
+                Ok(info) => info,
+                Err(code) => {
+                    unsafe { CloseHandle(h) };
+                    diag_details.push(format!("pid={pid} module_info=Err({code})"));
+                    let msg = if code != 0 {
+                        format!("無法取得 {PROC_NAME} 模組基址 (pid {pid}, err={code})")
+                    } else {
+                        format!("無法取得 {PROC_NAME} 模組基址 (pid {pid})")
+                    };
+                    attempts.push((pid, code, msg));
+                    continue;
+                }
+            };
+            if base == 0 {
+                unsafe { CloseHandle(h) };
+                diag_details.push(format!("pid={pid} module_base=0"));
+                attempts.push((pid, 0, format!("{PROC_NAME} 模組基址為 0 (pid {pid})")));
+                continue;
+            }
+
+            let proc = Proc { h, pid, base, size };
+            let hdr = match proc.read_with_err(base, 0x1000) {
+                Ok(hdr) if hdr.len() >= 2 && &hdr[0..2] == b"MZ" => hdr,
+                Ok(hdr) => {
+                    diag_details.push(format!(
+                        "pid={pid} read_pe_hdr=invalid_mz(len={})",
+                        hdr.len()
+                    ));
+                    attempts.push((pid, 0, format!("無法驗證 {PROC_NAME} 記憶體映像 (pid {pid})")));
+                    continue;
+                }
+                Err(code) => {
+                    diag_details.push(format!("pid={pid} read_pe_hdr=Err({code})"));
+                    attempts.push((pid, code, format_pe_read_error(pid, code)));
+                    continue;
+                }
+            };
+            let ts_str = pe_timestamp(&hdr)
+                .map(|ts| format!("{ts:#010x}"))
+                .unwrap_or_else(|| "unknown".to_string());
+            let skipped = if diag_details.is_empty() {
+                String::new()
+            } else {
+                format!(" skipped=[{}]", diag_details.join("; "))
+            };
+            diag_log(
+                "attach",
+                format!(
+                    "成功 pid={pid} candidates={pids:?} base={base:#x} size={size:#x} pe_ts={ts_str}{skipped}"
+                ),
+            );
+            return Ok(proc);
+        }
+
+        diag_log(
+            "attach",
+            format!(
+                "全部候選行程失敗 candidates={pids:?} | {}",
+                diag_details.join("; ")
+            ),
+        );
+        Err(pick_attach_error(&attempts))
+    }
+
+    /// 供背景掃描執行緒重開主 Worker 已綁定的特定 PID（不重掃 Toolhelp、避免多行程漂移與重複寫入 `[attach] 成功`）。
+    pub(crate) fn reopen_pid(pid: u32, base: usize, size: usize) -> Result<Proc, String> {
+        if base == 0 {
+            return Err(format!("{PROC_NAME} 模組基址為 0 (pid {pid})"));
+        }
         let h = unsafe {
             OpenProcess(
                 PROCESS_QUERY_INFORMATION
@@ -323,17 +550,36 @@ impl Proc {
             )
         };
         if h.is_null() {
-            return Err(format!("OpenProcess 失敗 (pid {pid})"));
+            let code = last_os_error_code();
+            let probe = probe_open_process(pid);
+            diag_log(
+                "attach",
+                format!(
+                    "背景掃描重開 pid={pid} 失敗：OpenProcess(0x0438)=Err({code}) probe(0x1000={}, 0x0410={})",
+                    format_probe_result(probe.query_limited),
+                    format_probe_result(probe.query_vm_read),
+                ),
+            );
+            return Err(format_open_process_error(pid, code, is_elevated()));
         }
-        let Some((base, size)) = module_info(pid, PROC_NAME) else {
-            unsafe { CloseHandle(h) };
-            return Err(format!("無法取得 {PROC_NAME} 模組基址 (pid {pid})"));
-        };
-        if base == 0 {
-            unsafe { CloseHandle(h) };
-            return Err(format!("{PROC_NAME} 模組基址為 0 (pid {pid})"));
+        let proc = Proc { h, pid, base, size };
+        match proc.read_with_err(base, 2) {
+            Ok(b) if b == [0x4D, 0x5A] => Ok(proc),
+            Ok(_) => {
+                diag_log(
+                    "attach",
+                    format!("背景掃描重開 pid={pid} 失敗：base={base:#x} 非 MZ 映像"),
+                );
+                Err(format!("遊戲行程已失效 (pid {pid})"))
+            }
+            Err(code) => {
+                diag_log(
+                    "attach",
+                    format!("背景掃描重開 pid={pid} 失敗：read_mz=Err({code})"),
+                );
+                Err(format_pe_read_error(pid, code))
+            }
         }
-        Ok(Proc { h, pid, base, size })
     }
 
     /// 檢查此 handle 對應的遊戲行程是否仍存活（讀模組基址 `MZ`）。
@@ -367,9 +613,9 @@ impl Proc {
         addr < mod_end && end > self.base
     }
 
-    pub fn read(&self, addr: usize, len: usize) -> Option<Vec<u8>> {
+    fn read_with_err(&self, addr: usize, len: usize) -> Result<Vec<u8>, u32> {
         if len == 0 {
-            return Some(Vec::new());
+            return Ok(Vec::new());
         }
         let mut buf = vec![0u8; len];
         let mut got = 0usize;
@@ -382,11 +628,19 @@ impl Proc {
                 &mut got,
             )
         };
-        if ok == 0 || got == 0 {
-            return None;
+        if ok == 0 {
+            // 必須在釋放 buf 前立即讀取 GetLastError，避免 HeapFree 覆蓋錯誤碼
+            return Err(last_os_error_code());
+        }
+        if got == 0 {
+            return Err(0);
         }
         buf.truncate(got);
-        Some(buf)
+        Ok(buf)
+    }
+
+    pub fn read(&self, addr: usize, len: usize) -> Option<Vec<u8>> {
+        self.read_with_err(addr, len).ok()
     }
 
     pub fn write(&self, addr: usize, data: &[u8]) -> bool {

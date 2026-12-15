@@ -3,4 +3,5 @@
 *.pdb
 
 *.bin
+pedit.log
 !origlib.json

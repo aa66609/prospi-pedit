@@ -13,6 +13,9 @@ use prospi::ui::{
 };
 
 fn main() {
+    prospi::diag::init_diag_log();
+    prospi::diag::install_panic_hook();
+
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
@@ -45,6 +48,7 @@ fn main() {
 
                 window.on_window_should_close(cx, move |_window, cx| {
                     UiBridge::shutdown_sync(&shutdown_win);
+                    prospi::diag::flush_diag_log();
                     cx.quit();
                     true
                 });
@@ -53,6 +57,7 @@ fn main() {
                     let h = shutdown_quit.clone();
                     async move {
                         UiBridge::shutdown_sync(&h);
+                        prospi::diag::flush_diag_log();
                     }
                 })
                 .detach();

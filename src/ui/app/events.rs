@@ -543,12 +543,27 @@ impl PeditApp {
         }
     }
 
-    // ── 剪貼簿複製位址
+    // ── 剪貼簿複製位址／診斷紀錄
 
     pub(crate) fn copy_addr(&mut self, addr: usize, cx: &mut Context<Self>) {
         let hex = format!("0x{addr:X}");
         cx.write_to_clipboard(ClipboardItem::new_string(hex.clone()));
         self.set_toast(format!("已複製位址 {hex}"), false);
+        cx.notify();
+    }
+
+    pub(crate) fn copy_diag_log(&mut self, cx: &mut Context<Self>) {
+        let text = crate::diag::read_diag_log();
+        if text.is_empty() {
+            self.set_toast("目前尚無診斷紀錄可複製", true);
+        } else {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            let msg = match crate::diag::diag_log_target_label() {
+                Some(label) => format!("已複製診斷 Log（對應 {label}），可直接 Ctrl+V 貼上回報"),
+                None => "已複製診斷 Log，可直接 Ctrl+V 貼上回報".to_string(),
+            };
+            self.set_toast(msg, false);
+        }
         cx.notify();
     }
 

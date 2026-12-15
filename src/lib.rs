@@ -18,6 +18,6 @@ pub mod ui;
 mod tests;
 
 // 公開子模組別名與扁平 re-export（同時相容 `prospi::player::*` 與 `prospi::*`）。
-pub use core::{aob, koshien, player, process, star};
+pub use core::{aob, diag, koshien, player, process, star};
 pub use core::*;
 pub use engine::*;

@@ -5,6 +5,7 @@ mod events;
 mod roster_model;
 mod sliders;
 
+use crate::diag::diag_log;
 use crate::engine::{EngineHandle, LockConfig, ModeSnapshot, ProcessStatus};
 use crate::player::{
     load_lib_checked, load_teams, origlib_path, teams_path, LibEntry, Player, SPEED_UI_MAX,
@@ -13,6 +14,7 @@ use crate::player::{
 use crate::star::GROWTH_EXP_N;
 use crate::ui::bridge::UiBridge;
 use crate::ui::theme::*;
+use crate::ui::widgets::{sb_btn, tip, BtnKind};
 use crate::ui_state::{GrowthDraft, GuardState, ScanState, WriteTracker};
 use gpui_kit::{
     actions,
@@ -515,8 +517,14 @@ impl PeditApp {
 
         let lp = origlib_path();
         let (origlib, origlib_corrupt) = match load_lib_checked(&lp) {
-            Ok(v) => (v, None),
-            Err(e) => (Vec::new(), Some(e)),
+            Ok(v) => {
+                diag_log("boot", format!("origlib 載入完成 count={}", v.len()));
+                (v, None)
+            }
+            Err(e) => {
+                diag_log("boot", format!("origlib 載入失敗：{e}"));
+                (Vec::new(), Some(e))
+            }
         };
         let teams = load_teams(&teams_path());
         window.focus(&focus_handle, cx);
@@ -749,6 +757,9 @@ impl PeditApp {
 
     fn render_editor_area(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.cur.is_none() {
+            let has_attach_err = !self.status.attached
+                && !self.attach_err.is_empty()
+                && !self.attach_err.starts_with("找不到行程");
             return div()
                 .flex_1()
                 .h_full()
@@ -758,27 +769,65 @@ impl PeditApp {
                 .items_center()
                 .justify_center()
                 .gap(px(8.0))
+                .px(px(24.0))
                 .child(
                     div()
                         .font_family(FONT_UI)
                         .text_size(px(15.0))
                         .font_weight(gpui_kit::FontWeight::BOLD)
                         .text_color(c(TEXT_SECONDARY))
-                        .child("請從左側名冊選擇一位選手"),
+                        .child(if has_attach_err {
+                            "無法附加遊戲行程"
+                        } else {
+                            "請從左側名冊選擇一位選手"
+                        }),
                 )
                 .child(
                     div()
+                        .max_w(px(560.0))
                         .font_family(FONT_UI)
                         .text_size(px(12.0))
-                        .text_color(c(TEXT_TERTIARY))
-                        .child(if !self.status.attached {
-                            "尚未附加遊戲行程：啟動 eBaseball PRO SPIRIT 後點擊上方「重新附加」"
-                        } else if self.mode == AppMode::Koshien {
-                            "栄冠模式會自動偵測部員名單；亦可切換「新生招募」檢視 49 區候選人"
+                        .text_color(if has_attach_err {
+                            c(STATE_DANGER)
                         } else {
-                            "所有修改即時寫入記憶體並同步鎖定目標；Ctrl+F 可快速搜尋選手"
+                            c(TEXT_TERTIARY)
+                        })
+                        .child(if has_attach_err {
+                            self.attach_err.clone()
+                        } else if !self.status.attached {
+                            "尚未附加遊戲行程：啟動 eBaseball PRO SPIRIT 後點擊上方「重新附加」".to_string()
+                        } else if self.mode == AppMode::Koshien {
+                            "栄冠模式會自動偵測部員名單；亦可切換「新生招募」檢視 49 區候選人".to_string()
+                        } else {
+                            "所有修改即時寫入記憶體並同步鎖定目標；Ctrl+F 可快速搜尋選手".to_string()
                         }),
                 )
+                .when(has_attach_err, |d| {
+                    d.child(
+                        div()
+                            .pt(px(4.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                sb_btn("btn-empty-reattach", "重新附加", BtnKind::Primary, false, true)
+                                    .on_click(cx.listener(|this, _, _, cx| this.reattach(cx))),
+                            )
+                            .child(
+                                sb_btn(
+                                    "btn-empty-copy-log",
+                                    "複製診斷 Log",
+                                    BtnKind::Default,
+                                    false,
+                                    true,
+                                )
+                                .tooltip(tip(
+                                    "複製完整診斷紀錄（含權限、OpenProcess 錯誤碼與探針，對應 pedit.log）",
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| this.copy_diag_log(cx))),
+                            ),
+                    )
+                })
                 .into_any_element();
         }
 

@@ -33,7 +33,7 @@ fn main() {
     let rc_file = out_dir.join("pedit.rc");
     let res_file = out_dir.join("pedit.res");
 
-    let ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.3.0".to_string());
+    let ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.3.1".to_string());
     let nums: Vec<u16> = ver
         .split('.')
         .take(3)
@@ -42,7 +42,7 @@ fn main() {
     let (maj, min, pat) = (
         nums.first().copied().unwrap_or(0),
         nums.get(1).copied().unwrap_or(3),
-        nums.get(2).copied().unwrap_or(0),
+        nums.get(2).copied().unwrap_or(1),
     );
 
     let ico_escaped = ico_path.to_string_lossy().replace('\\', "\\\\");

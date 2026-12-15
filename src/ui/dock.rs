@@ -174,7 +174,7 @@ impl PeditApp {
                             .rounded(px(R_CTL))
                             .cursor_pointer()
                             .hover(|s| s.bg(c(SURFACE_HOVER)))
-                            .tooltip(tip("點擊檢視最近 20 筆寫入紀錄"))
+                            .tooltip(tip("點擊檢視最近 20 筆寫入紀錄／複製診斷 Log"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.log_popover_open = !this.log_popover_open;
                                 this.aob_popover_open = false;
@@ -493,12 +493,30 @@ impl PeditApp {
                             .child("最近 20 筆寫入紀錄"),
                     )
                     .child(
-                        sb_btn("btn-close-log", "關閉", BtnKind::Ghost, false, true).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.log_popover_open = false;
-                                cx.notify();
-                            }),
-                        ),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                sb_btn(
+                                    "btn-copy-diag-log",
+                                    "複製診斷 Log",
+                                    BtnKind::Default,
+                                    false,
+                                    true,
+                                )
+                                .tooltip(tip(
+                                    "複製完整診斷紀錄（含環境、OpenProcess 錯誤碼與 AOB 摘要，對應 pedit.log）",
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| this.copy_diag_log(cx))),
+                            )
+                            .child(
+                                sb_btn("btn-close-log", "關閉", BtnKind::Ghost, false, true)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.log_popover_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
             .child(

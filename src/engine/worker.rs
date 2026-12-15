@@ -2,6 +2,7 @@
 
 use super::protocol::*;
 use crate::core::aob::{aob_cache_clear, resolve_globals, ResolvedGlobals};
+use crate::core::diag::{diag_log, flush_diag_log};
 use crate::core::koshien::{
     clear_koshien_roster_use_limits, clear_koshien_use_limits, clear_negative_roster_cache,
     koshien_item_obj, koshien_modeobj, koshien_pracbuff_days, koshien_roster_cancellable,
@@ -45,6 +46,15 @@ pub(super) struct EventSink {
 
 impl EventSink {
     fn emit(&self, ev: EngineEvent) {
+        match ev {
+            EngineEvent::Error(ref msg) => diag_log("error", msg),
+            EngineEvent::BulkActionDone {
+                ok: false,
+                ref message,
+                ..
+            } => diag_log("bulk", message),
+            _ => {}
+        }
         if self.tx.send(ev).is_ok() {
             if let Some(ref cb) = self.notifier {
                 let _ = catch_unwind(AssertUnwindSafe(|| cb()));
@@ -82,6 +92,7 @@ struct WorkerState {
     session_gen: Arc<AtomicU64>,
     active_scan_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     active_scan_joins: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    last_koshien_count: Option<usize>,
 }
 
 impl WorkerState {
@@ -103,6 +114,7 @@ impl WorkerState {
             session_gen,
             active_scan_cancel,
             active_scan_joins,
+            last_koshien_count: None,
         }
     }
 
@@ -140,11 +152,14 @@ impl WorkerState {
             return;
         }
         match self.recruit_patch.restore(p) {
-            Ok(true) => sink.emit(EngineEvent::RecruitRateState {
-                enabled: false,
-                pid: None,
-                message: "已自動還原招募機率原始資料表".into(),
-            }),
+            Ok(true) => {
+                diag_log("recruit", format!("已自動還原招募機率原始資料表 pid={}", p.pid));
+                sink.emit(EngineEvent::RecruitRateState {
+                    enabled: false,
+                    pid: None,
+                    message: "已自動還原招募機率原始資料表".into(),
+                });
+            }
             Ok(false) => {}
             Err(e) => sink.emit(EngineEvent::Error(e)),
         }
@@ -205,12 +220,17 @@ impl WorkerState {
                 }
                 let adopted_patch = self.recruit_patch.detect_existing_patch(&p);
                 let adopted_pid = p.pid;
+                if force_reattach || prev_pid != new_pid {
+                    log_resolved_globals(p.pid, &r);
+                }
                 self.resolved = Some(r);
                 self.proc = Some(p);
+                self.last_koshien_count = None;
                 if force_reattach || prev_pid != new_pid {
                     sink.emit(EngineEvent::Status(self.status()));
                 }
                 if adopted_patch {
+                    diag_log("recruit", format!("接管既有招募 100% 狀態 pid={adopted_pid}"));
                     sink.emit(EngineEvent::RecruitRateState {
                         enabled: true,
                         pid: Some(adopted_pid),
@@ -220,10 +240,12 @@ impl WorkerState {
                 Ok(())
             }
             Err(e) => {
-                if prev_pid.is_some() {
+                if let Some(old_pid) = prev_pid {
+                    diag_log("attach", format!("原本的遊戲行程已斷線 old_pid={old_pid}"));
                     if self.lock_target.take().is_some() {
                         self.emit_lock_target(sink);
                     }
+                    self.last_koshien_count = None;
                     self.bump_session();
                     sink.emit(EngineEvent::Status(self.status()));
                 }
@@ -319,6 +341,31 @@ fn detect_growth_owners(p: &Proc, players: &[Player]) -> Vec<usize> {
     owners
 }
 
+fn log_resolved_globals(pid: u32, r: &ResolvedGlobals) {
+    let sum = ResolvedSummary::from_resolved(r);
+    let fmt_rva = |opt: Option<usize>| {
+        opt.map(|v| format!("{v:#x}"))
+            .unwrap_or_else(|| "none".to_string())
+    };
+    let tag = |from_aob: bool| if from_aob { "AOB" } else { "保底" };
+    diag_log(
+        "aob",
+        format!(
+            "pid={pid} koshien={}({}) shared={}({}) star_root={} star_use={}({}) recruit_base={} recruit_bonus={}({})",
+            fmt_rva(sum.koshien_static_rva),
+            tag(sum.koshien_from_aob),
+            fmt_rva(sum.shared_items_rva),
+            tag(sum.shared_from_aob),
+            fmt_rva(sum.star_root_rva),
+            fmt_rva(sum.star_use_ptr_rva),
+            tag(sum.star_from_aob),
+            fmt_rva(sum.recruit_rate_base_rva),
+            fmt_rva(sum.recruit_rate_bonus_rva),
+            tag(sum.recruit_rate_from_aob),
+        ),
+    );
+}
+
 pub(super) fn worker_loop(
     rx: Receiver<EngineCommand>,
     sink: EventSink,
@@ -340,6 +387,7 @@ pub(super) fn worker_loop(
             Ok(EngineCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
                 st.bump_session();
                 let _ = catch_unwind(AssertUnwindSafe(|| st.restore_recruit_patch_if_active(&sink)));
+                flush_diag_log();
                 sink.emit(EngineEvent::ShutdownAck);
                 break;
             }
@@ -452,10 +500,12 @@ fn handle_command(st: &mut WorkerState, cmd: EngineCommand, sink: &EventSink) {
             st.cancel_active_scan();
         }
         EngineCommand::QueryStatus => {
-            if st.proc.as_ref().is_some_and(|p| !p.is_alive()) {
+            if let Some(dead_pid) = st.proc.as_ref().filter(|p| !p.is_alive()).map(|p| p.pid) {
+                diag_log("attach", format!("QueryStatus 偵測遊戲行程已結束 pid={dead_pid}"));
                 st.restore_recruit_patch_if_active(sink);
                 st.proc = None;
                 st.resolved = None;
+                st.last_koshien_count = None;
                 if st.lock_target.take().is_some() {
                     st.emit_lock_target(sink);
                 }
@@ -482,10 +532,12 @@ fn handle_command(st: &mut WorkerState, cmd: EngineCommand, sink: &EventSink) {
         EngineCommand::ClearCaches => {
             aob_cache_clear();
             roster_cache_clear();
-            if st.proc.as_ref().is_some_and(|p| !p.is_alive()) {
+            if let Some(dead_pid) = st.proc.as_ref().filter(|p| !p.is_alive()).map(|p| p.pid) {
+                diag_log("attach", format!("ClearCaches 偵測遊戲行程已結束 pid={dead_pid}"));
                 st.restore_recruit_patch_if_active(sink);
                 st.proc = None;
                 st.resolved = None;
+                st.last_koshien_count = None;
                 if st.lock_target.take().is_some() {
                     st.emit_lock_target(sink);
                 }
@@ -590,20 +642,34 @@ fn handle_command(st: &mut WorkerState, cmd: EngineCommand, sink: &EventSink) {
             if !fast.is_empty() || !allow_full_scan {
                 let players: Vec<Player> = fast.iter().filter_map(|&o| Player::load(p, o)).collect();
                 let growth_owners = detect_growth_owners(p, &players);
+                if st.last_koshien_count != Some(players.len()) {
+                    diag_log(
+                        "koshien",
+                        format!(
+                            "快速名單載入 count={} (raw_objs={}, growth_owners={})",
+                            players.len(),
+                            fast.len(),
+                            growth_owners.len()
+                        ),
+                    );
+                    st.last_koshien_count = Some(players.len());
+                }
                 sink.emit(EngineEvent::KoshienRosterLoaded {
                     players,
                     growth_owners,
                 });
                 return;
             }
-            clear_negative_roster_cache(p.pid);
+            let (target_pid, target_base, target_size) = (p.pid, p.base, p.size);
+            diag_log("koshien", "快速名單為空，啟動背景全掃");
+            clear_negative_roster_cache(target_pid);
             let sink2 = sink.clone();
             spawn_bg_scan(
                 st,
                 "prospi-koshien-scan",
                 sink,
                 move |cancel, gen_snap, gen_arc, guard| {
-                    let result = Proc::attach().map(|p2| {
+                    let result = Proc::reopen_pid(target_pid, target_base, target_size).map(|p2| {
                         let objs = koshien_roster_cancellable(&p2, &cancel);
                         let players: Vec<Player> =
                             objs.iter().filter_map(|&o| Player::load(&p2, o)).collect();
@@ -615,16 +681,25 @@ fn handle_command(st: &mut WorkerState, cmd: EngineCommand, sink: &EventSink) {
                     if cancel.load(Ordering::Acquire)
                         || gen_arc.load(Ordering::Acquire) != gen_snap
                     {
+                        diag_log("koshien", "背景名單掃描已取消");
                         sink2.emit(EngineEvent::ScanCancelled);
                         return;
                     }
                     match result {
-                        Ok((players, growth_owners)) => sink2.emit(
-                            EngineEvent::KoshienRosterLoaded {
+                        Ok((players, growth_owners)) => {
+                            diag_log(
+                                "koshien",
+                                format!(
+                                    "背景名單掃描完成 count={} (growth_owners={})",
+                                    players.len(),
+                                    growth_owners.len()
+                                ),
+                            );
+                            sink2.emit(EngineEvent::KoshienRosterLoaded {
                                 players,
                                 growth_owners,
-                            },
-                        ),
+                            });
+                        }
                         Err(e) => sink2.emit(EngineEvent::AttachFailed(e)),
                     }
                 },
@@ -683,11 +758,14 @@ fn handle_command(st: &mut WorkerState, cmd: EngineCommand, sink: &EventSink) {
             let Some(p) = st.proc.as_ref() else { return };
             if enable {
                 match st.recruit_patch.enable(p) {
-                    Ok(()) => sink.emit(EngineEvent::RecruitRateState {
-                        enabled: true,
-                        pid: Some(p.pid),
-                        message: "已啟用招募機率 100%（tier 1–5 必中，關閉修改器將自動還原）".into(),
-                    }),
+                    Ok(()) => {
+                        diag_log("recruit", format!("已啟用招募機率 100% pid={}", p.pid));
+                        sink.emit(EngineEvent::RecruitRateState {
+                            enabled: true,
+                            pid: Some(p.pid),
+                            message: "已啟用招募機率 100%（tier 1–5 必中，關閉修改器將自動還原）".into(),
+                        });
+                    }
                     Err(e) => {
                         sink.emit(EngineEvent::RecruitRateState {
                             enabled: st.recruit_patch.is_active_for(p.pid),
@@ -699,15 +777,21 @@ fn handle_command(st: &mut WorkerState, cmd: EngineCommand, sink: &EventSink) {
                 }
             } else {
                 match st.recruit_patch.restore(p) {
-                    Ok(restored) => sink.emit(EngineEvent::RecruitRateState {
-                        enabled: false,
-                        pid: None,
-                        message: if restored {
-                            "已恢復遊戲原始招募機率表".into()
-                        } else {
-                            "招募機率原本即為遊戲原始值".into()
-                        },
-                    }),
+                    Ok(restored) => {
+                        diag_log(
+                            "recruit",
+                            format!("停用招募機率 100% pid={} restored={restored}", p.pid),
+                        );
+                        sink.emit(EngineEvent::RecruitRateState {
+                            enabled: false,
+                            pid: None,
+                            message: if restored {
+                                "已恢復遊戲原始招募機率表".into()
+                            } else {
+                                "招募機率原本即為遊戲原始值".into()
+                            },
+                        });
+                    }
                     Err(e) => {
                         sink.emit(EngineEvent::RecruitRateState {
                             enabled: st.recruit_patch.is_active_for(p.pid),
@@ -726,15 +810,21 @@ fn handle_command(st: &mut WorkerState, cmd: EngineCommand, sink: &EventSink) {
             }
             let Some(p) = st.proc.as_ref() else { return };
             match st.recruit_patch.restore(p) {
-                Ok(restored) => sink.emit(EngineEvent::RecruitRateState {
-                    enabled: false,
-                    pid: None,
-                    message: if restored {
-                        "已恢復遊戲原始招募機率表".into()
-                    } else {
-                        "目前無本次修改器套用的招募機率變更".into()
-                    },
-                }),
+                Ok(restored) => {
+                    diag_log(
+                        "recruit",
+                        format!("手動恢復招募機率 pid={} restored={restored}", p.pid),
+                    );
+                    sink.emit(EngineEvent::RecruitRateState {
+                        enabled: false,
+                        pid: None,
+                        message: if restored {
+                            "已恢復遊戲原始招募機率表".into()
+                        } else {
+                            "目前無本次修改器套用的招募機率變更".into()
+                        },
+                    });
+                }
                 Err(e) => sink.emit(EngineEvent::Error(e)),
             }
         }
@@ -747,6 +837,7 @@ fn handle_command(st: &mut WorkerState, cmd: EngineCommand, sink: &EventSink) {
             if let Some(g) = star_live_growth(p) {
                 if let Some(pl_addr) = g.checked_sub(GROWTH_FROM_PLAYER) {
                     if let Some(pl) = Player::load(p, pl_addr) {
+                        diag_log("scan", "明星主角快速定位命中 count=1");
                         sink.emit(EngineEvent::StarProtagonistLoaded {
                             players: vec![pl],
                             growth_bases: vec![g],
@@ -755,13 +846,15 @@ fn handle_command(st: &mut WorkerState, cmd: EngineCommand, sink: &EventSink) {
                     }
                 }
             }
+            let (target_pid, target_base, target_size) = (p.pid, p.base, p.size);
+            diag_log("scan", "明星主角快速定位未命中，啟動背景掃描");
             let sink2 = sink.clone();
             spawn_bg_scan(
                 st,
                 "prospi-star-scan",
                 sink,
                 move |cancel, gen_snap, gen_arc, guard| {
-                    let result = Proc::attach().map(|p2| {
+                    let result = Proc::reopen_pid(target_pid, target_base, target_size).map(|p2| {
                         let mut players = Vec::new();
                         let mut growth_bases = Vec::new();
                         for g in find_growth_structs_hot_or_full_cancellable(&p2, &cancel) {
@@ -791,29 +884,38 @@ fn handle_command(st: &mut WorkerState, cmd: EngineCommand, sink: &EventSink) {
                     if cancel.load(Ordering::Acquire)
                         || gen_arc.load(Ordering::Acquire) != gen_snap
                     {
+                        diag_log("scan", "明星主角背景掃描已取消");
                         sink2.emit(EngineEvent::ScanCancelled);
                         return;
                     }
                     match result {
-                        Ok((players, growth_bases)) => sink2.emit(
-                            EngineEvent::StarProtagonistLoaded {
+                        Ok((players, growth_bases)) => {
+                            diag_log("scan", format!("明星主角背景掃描完成 count={}", players.len()));
+                            sink2.emit(EngineEvent::StarProtagonistLoaded {
                                 players,
                                 growth_bases,
-                            },
-                        ),
+                            });
+                        }
                         Err(e) => sink2.emit(EngineEvent::AttachFailed(e)),
                     }
                 },
             );
         }
         EngineCommand::ScanAllPlayers => {
+            if let Err(e) = st.ensure_attached(false, sink) {
+                sink.emit(EngineEvent::AttachFailed(e));
+                return;
+            }
+            let Some(p) = st.proc.as_ref() else { return };
+            let (target_pid, target_base, target_size) = (p.pid, p.base, p.size);
+            diag_log("scan", "啟動明星全記憶體掃描");
             let sink2 = sink.clone();
             spawn_bg_scan(
                 st,
                 "prospi-player-scan",
                 sink,
                 move |cancel, gen_snap, gen_arc, guard| {
-                    let result = Proc::attach().map(|p2| {
+                    let result = Proc::reopen_pid(target_pid, target_base, target_size).map(|p2| {
                         let s_prog = sink2.clone();
                         let c_prog = cancel.clone();
                         let g_prog = gen_arc.clone();
@@ -834,14 +936,25 @@ fn handle_command(st: &mut WorkerState, cmd: EngineCommand, sink: &EventSink) {
                     if cancel.load(Ordering::Acquire)
                         || gen_arc.load(Ordering::Acquire) != gen_snap
                     {
+                        diag_log("scan", "明星全記憶體掃描已取消");
                         sink2.emit(EngineEvent::ScanCancelled);
                         return;
                     }
                     match result {
-                        Ok((players, growth_owners)) => sink2.emit(EngineEvent::ScanCompleted {
-                            players,
-                            growth_owners,
-                        }),
+                        Ok((players, growth_owners)) => {
+                            diag_log(
+                                "scan",
+                                format!(
+                                    "明星全記憶體掃描完成 count={} (growth_owners={})",
+                                    players.len(),
+                                    growth_owners.len()
+                                ),
+                            );
+                            sink2.emit(EngineEvent::ScanCompleted {
+                                players,
+                                growth_owners,
+                            });
+                        }
                         Err(e) => sink2.emit(EngineEvent::AttachFailed(e)),
                     }
                 },

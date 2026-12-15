@@ -1138,3 +1138,223 @@ fn tri_review_regressions_origlib_checked_and_l3_prune_flag() {
     assert!(!is_crash_byte(OFF_ABIL2 + 6, 0x44));
     assert!(!is_crash_byte(OFF_ABIL2 + 6, 0xCC));
 }
+
+// ── 7. 診斷日誌（pedit.log）與 OpenProcess 錯誤診斷測試
+
+#[test]
+fn diag_buffer_dedup_sanitize_flush_cap_and_file_attach() {
+    use crate::diag::{sanitize_single_line, DiagBuffer, DiagTargetKind};
+
+    assert_eq!(sanitize_single_line("a\r\nb\nc\0d"), "a  b c d");
+
+    let mut b = DiagBuffer::new_memory(4096);
+    b.log("12:00:00.000", "attach", "fail err=5");
+    b.log("12:00:00.100", "attach", "fail err=5");
+    b.log("12:00:00.200", "attach", "fail err=5");
+    let snap1 = b.snapshot();
+    assert!(snap1.contains("[12:00:00.000] [attach] fail err=5"));
+    assert!(snap1.contains("重複省略 2 次"));
+
+    // snapshot 為純唯讀，繼續重複仍應累計為 3 次
+    b.log("12:00:00.300", "attach", "fail err=5");
+    b.log("12:00:01.000", "aob", "resolved ok");
+    let snap2 = b.snapshot();
+    assert!(snap2.contains("重複省略 3 次"));
+    assert!(snap2.contains("[12:00:01.000] [aob] resolved ok"));
+
+    // 測試 attach_file 會覆寫舊內容並補寫既有記憶體紀錄
+    let tmp = std::env::temp_dir().join(format!("prospi_diag_test_{}.log", std::process::id()));
+    std::fs::write(&tmp, "STALE_PREVIOUS_RUN\n").unwrap();
+    b.attach_file(tmp.clone(), DiagTargetKind::TempDir).unwrap();
+    b.log("12:00:02.000", "scan", "done");
+    b.log("12:00:02.100", "scan", "done");
+    b.flush_pending("12:00:03.000");
+
+    let disk = std::fs::read_to_string(&tmp).unwrap();
+    let _ = std::fs::remove_file(&tmp);
+    assert!(!disk.contains("STALE_PREVIOUS_RUN"));
+    assert!(disk.contains("[12:00:00.000] [attach] fail err=5"));
+    assert!(disk.contains("[12:00:02.000] [scan] done"));
+    assert!(disk.contains("重複省略 1 次"));
+
+    // 測試大小上限保護：超出後只印一次截斷標記並停止追加
+    let mut small = DiagBuffer::new_memory(64);
+    small.log("00:00:00.000", "t", "short line");
+    assert!(!small.is_truncated());
+    small.log("00:00:01.000", "t", &"X".repeat(100));
+    assert!(small.is_truncated());
+    let len_after_cap = small.snapshot().len();
+    small.log("00:00:02.000", "t", "should be ignored");
+    assert_eq!(small.snapshot().len(), len_after_cap);
+    assert!(small.snapshot().contains("已達日誌上限"));
+}
+
+#[test]
+fn diag_path_temp_detection_and_user_profile_redaction() {
+    use crate::diag::{is_path_in_temp, redact_user_dir};
+    use std::path::Path;
+
+    let temp = Path::new(r"C:\Users\Alice\AppData\Local\Temp");
+    assert!(is_path_in_temp(
+        Path::new(r"C:\users\alice\appdata\local\temp\Rar$EX00\pedit.exe"),
+        temp
+    ));
+    assert!(is_path_in_temp(
+        Path::new(r"\\?\C:\Users\Alice\AppData\Local\Temp\zip\pedit.exe"),
+        temp
+    ));
+    assert!(!is_path_in_temp(Path::new(r"C:\Temp2\pedit.exe"), Path::new(r"C:\Temp")));
+    assert!(!is_path_in_temp(temp, temp));
+    assert!(!is_path_in_temp(Path::new(r"D:\prospi\pedit.exe"), temp));
+
+    assert_eq!(
+        redact_user_dir(
+            r"讀取 c:\users\alice\Desktop\origlib.json 與 C:\Users\Alice\tmp 失敗",
+            r"C:\Users\Alice\"
+        ),
+        r"讀取 %USERPROFILE%\Desktop\origlib.json 與 %USERPROFILE%\tmp 失敗"
+    );
+    // 自訂非 Users 前綴必須保留邊界，不可誤傷 Alice2 / Alice.bak
+    assert_eq!(
+        redact_user_dir(r"路徑 D:\Profiles\Alice2\Desktop\a.json", r"D:\Profiles\Alice"),
+        r"路徑 D:\Profiles\Alice2\Desktop\a.json"
+    );
+    assert_eq!(
+        redact_user_dir(r"路徑 D:\Profiles\Alice.bak\Desktop\a.json", r"D:\Profiles\Alice"),
+        r"路徑 D:\Profiles\Alice.bak\Desktop\a.json"
+    );
+    assert_eq!(
+        redact_user_dir(r"路徑 D:\Profiles\Alice\Desktop\a.json", r"D:\Profiles\Alice"),
+        r"路徑 %USERPROFILE%\Desktop\a.json"
+    );
+    // 跨帳號提權、前綴重疊（John vs John Smith / Alice.DESKTOP-123）、含引號括號帳號名與逗號/分號保護
+    assert_eq!(
+        redact_user_dir(r"讀取 C:\Users\John Smith\Desktop\origlib.json 失敗", r"C:\Users\John"),
+        r"讀取 %USERPROFILE%\Desktop\origlib.json 失敗"
+    );
+    assert_eq!(
+        redact_user_dir(
+            r"讀取 C:\Users\Alice.DESKTOP-123\Desktop\origlib.json 失敗",
+            r"C:\Users\Alice"
+        ),
+        r"讀取 %USERPROFILE%\Desktop\origlib.json 失敗"
+    );
+    assert_eq!(
+        redact_user_dir(r"讀取 C:\Users\O'Brien\Downloads\origlib.json 失敗", r"C:\Users\Admin"),
+        r"讀取 %USERPROFILE%\Downloads\origlib.json 失敗"
+    );
+    assert_eq!(
+        redact_user_dir(r"讀取 C:\Users\Bob, 改用 .\origlib.json", r"C:\Users\Admin"),
+        r"讀取 %USERPROFILE%, 改用 .\origlib.json"
+    );
+    // 跨帳號提權、8.3 短路徑、正斜線、Debug 跳脫、含空白帳號名與 Cargo registry panic 路徑
+    assert_eq!(
+        redact_user_dir(r"讀取 C:\Users\Bob\Desktop\pedit\origlib.json 失敗", r"C:\Users\Admin"),
+        r"讀取 %USERPROFILE%\Desktop\pedit\origlib.json 失敗"
+    );
+    assert_eq!(
+        redact_user_dir(
+            r"讀取 C:\Users\JOHNSM~1\AppData\Local\Temp\Rar$EX00\origlib.json 失敗",
+            r"C:\Users\John Smith"
+        ),
+        r"讀取 %USERPROFILE%\AppData\Local\Temp\Rar$EX00\origlib.json 失敗"
+    );
+    assert_eq!(
+        redact_user_dir(
+            r"讀取 C:\Users\John Smith\Desktop\origlib.json 失敗",
+            r"C:\Users\Admin"
+        ),
+        r"讀取 %USERPROFILE%\Desktop\origlib.json 失敗"
+    );
+    assert_eq!(
+        redact_user_dir("讀取 C:/Users/Alice/Desktop/origlib.json 失敗", r"C:\Users\Alice"),
+        "讀取 %USERPROFILE%/Desktop/origlib.json 失敗"
+    );
+    assert_eq!(
+        redact_user_dir(
+            &format!("failed to open {:?}", r"C:\Users\Alice\Desktop\origlib.json"),
+            r"C:\Users\Alice"
+        ),
+        "failed to open \"%USERPROFILE%\\\\Desktop\\\\origlib.json\""
+    );
+    assert_eq!(
+        redact_user_dir(
+            r"at C:\Users\aa666\.cargo\registry\src\index.crates.io\gpui\src\lib.rs:42:10: boom",
+            r"C:\Users\Player1"
+        ),
+        r"at %USERPROFILE%\.cargo\registry\src\index.crates.io\gpui\src\lib.rs:42:10: boom"
+    );
+    assert_eq!(
+        redact_user_dir(r"讀取 C:\Users\Alice 失敗，改用 D:\tmp\a.json", ""),
+        r"讀取 %USERPROFILE% 失敗，改用 D:\tmp\a.json"
+    );
+    assert_eq!(
+        redact_user_dir(r"讀取 C:\Users\小明\Desktop\origlib.json 失敗", r"C:\Users\小明"),
+        r"讀取 %USERPROFILE%\Desktop\origlib.json 失敗"
+    );
+    assert_eq!(redact_user_dir(r"路徑 C:\Users\", ""), r"路徑 C:\Users\");
+    assert_eq!(redact_user_dir("無路徑", ""), "無路徑");
+}
+
+#[test]
+fn process_open_error_format_multi_pid_picker_and_pe_timestamp() {
+    use crate::diag::{is_elevated, windows_version_string};
+
+    let m_user = format_open_process_error(17284, 5, Some(false));
+    assert!(m_user.contains("pid 17284"));
+    assert!(m_user.contains("err=5"));
+    assert!(m_user.contains("以系統管理員身分執行"));
+
+    let m_admin = format_open_process_error(17284, 5, Some(true));
+    assert!(m_admin.contains("err=5"));
+    assert!(m_admin.contains("已為管理員"));
+
+    let m_unk = format_open_process_error(17284, 5, None);
+    assert!(m_unk.contains("err=5"));
+
+    let m_dead = format_open_process_error(17284, 87, Some(false));
+    assert!(m_dead.contains("err=87"));
+
+    let m_other = format_open_process_error(17284, 299, Some(false));
+    assert_eq!(m_other, "OpenProcess 失敗 (pid 17284, err=299)");
+
+    let pe_denied = format_pe_read_error(17284, 5);
+    assert!(pe_denied.contains("pid 17284"));
+    assert!(pe_denied.contains("err=5"));
+    assert!(pe_denied.contains("防毒或反作弊"));
+    assert_eq!(
+        format_pe_read_error(17284, 299),
+        "讀取遊戲 PE Header 失敗 (pid 17284, err=299)"
+    );
+
+    assert_eq!(format_probe_result(Ok(())), "OK");
+    assert_eq!(format_probe_result(Err(5)), "Err(5)");
+
+    // 多行程失敗時優先回報最具行動力的 err=5
+    let picked = pick_attach_error(&[
+        (100, 87, "err87".into()),
+        (200, 5, "err5".into()),
+        (300, 0, "mod0".into()),
+    ]);
+    assert_eq!(picked, "err5");
+    assert_eq!(
+        pick_attach_error(&[(100, 87, "first".into()), (200, 299, "last".into())]),
+        "last"
+    );
+    assert!(!pick_attach_error(&[]).is_empty());
+
+    // PE TimeDateStamp 解析與邊界防呆
+    let mut hdr = vec![0u8; 0x100];
+    hdr[0..2].copy_from_slice(b"MZ");
+    hdr[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    hdr[0x80..0x84].copy_from_slice(b"PE\0\0");
+    hdr[0x88..0x8C].copy_from_slice(&0x6926_1234u32.to_le_bytes());
+    assert_eq!(pe_timestamp(&hdr), Some(0x6926_1234));
+    assert_eq!(pe_timestamp(&hdr[..0x30]), None);
+    hdr[0x3C..0x40].copy_from_slice(&0xFFFF_FFFCu32.to_le_bytes());
+    assert_eq!(pe_timestamp(&hdr), None);
+
+    // Windows 實機環境探針基本 smoke test（不觸碰任何外部行程）
+    assert!(is_elevated().is_some());
+    assert!(windows_version_string().starts_with("Windows "));
+}
